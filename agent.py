@@ -11,19 +11,24 @@ from psycopg2 import pool
 
 load_dotenv()
 
-# Setup logging to stdout (Kubernetes captures stdout)
+log_dir = os.path.join(os.path.expanduser("~"), ".log")
+os.makedirs(log_dir, exist_ok=True)
+log_file = os.path.join(log_dir, "log_parser.log")
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    stream=sys.stdout
+    handlers=[
+        logging.FileHandler(log_file),
+        logging.StreamHandler(sys.stdout)
+    ]
 )
 logger = logging.getLogger(__name__)
 
-LOG_PATH = "/var/log/auth.log"
+LOG_PATH = os.getenv("LOG_PATH", "/var/log/auth.log")
 HOSTNAME = socket.gethostname()
 LOCAL_IP = socket.gethostbyname(HOSTNAME)
 
-# Database configuration
 DB_CONFIG = {
     "host": os.getenv("DB_HOST", "localhost"),
     "port": int(os.getenv("DB_PORT", 5432)),
@@ -33,16 +38,14 @@ DB_CONFIG = {
     "connect_timeout": 5,
 }
 
-# Connection pool (reuse connections)
 db_pool = None
 
 def init_db_pool():
-    """Initialize connection pool"""
     global db_pool
     try:
         db_pool = psycopg2.pool.SimpleConnectionPool(
-            1,  # min connections
-            5,  # max connections
+            1,
+            5,
             **DB_CONFIG
         )
         logger.info("Database connection pool initialized")
@@ -52,7 +55,6 @@ def init_db_pool():
         return False
 
 def get_db():
-    """Get a connection from the pool with retry logic"""
     max_retries = 3
     retry_delay = 1
     
@@ -69,13 +71,12 @@ def get_db():
             logger.warning(f"Database connection attempt {attempt + 1}/{max_retries} failed: {e}")
             if attempt < max_retries - 1:
                 time.sleep(retry_delay)
-                retry_delay *= 2  # Exponential backoff
+                retry_delay *= 2
             else:
                 logger.error("Failed to connect to database after all retries")
                 raise
 
 def release_db(conn):
-    """Return connection to pool"""
     try:
         if db_pool and conn:
             db_pool.putconn(conn)
@@ -89,7 +90,6 @@ PATTERNS = [
 ]
 
 def parse(line):
-    """Parse a log line"""
     for event_type, severity, pattern in PATTERNS:
         m = pattern.search(line)
         if m:
@@ -103,13 +103,11 @@ def parse(line):
     return None
 
 def get_asset_id():
-    """Get or create asset ID for this host"""
     conn = None
     try:
         conn = get_db()
         cur = conn.cursor()
         
-        # Try to find existing asset
         cur.execute("SELECT id FROM asset WHERE hostname = %s", (HOSTNAME,))
         row = cur.fetchone()
         
@@ -118,7 +116,6 @@ def get_asset_id():
             conn.commit()
             return str(row[0])
         
-        # Create new asset
         asset_id = str(uuid.uuid4())
         cur.execute(
             "INSERT INTO asset (id, hostname, ip_address, created_at) VALUES (%s, %s, %s, NOW())",
@@ -138,20 +135,17 @@ def get_asset_id():
             release_db(conn)
 
 def save(event, asset_id):
-    """Save event to database"""
     conn = None
     try:
         conn = get_db()
         cur = conn.cursor()
         
-        # Insert log event
         event_id = str(uuid.uuid4())
         cur.execute("""
             INSERT INTO log_event (id, asset_id, event_time, severity, source_ip, username_attempted, raw_message, log_source_type)
             VALUES (%s, %s, NOW(), %s, %s, %s, %s, 'ssh')
         """, (event_id, asset_id, event["severity"], event["source_ip"], event["username"], event["raw_message"]))
         
-        # Create alert for suspicious events
         if event["event_type"] in ("failed_password", "invalid_user"):
             alert_id = str(uuid.uuid4())
             cur.execute("""
@@ -167,16 +161,13 @@ def save(event, asset_id):
         logger.error(f"Error saving event: {e}")
         if conn:
             conn.rollback()
-        # Don't crash, just skip this event
     finally:
         if conn:
             release_db(conn)
 
 def tail_file(filepath):
-    """Generator that tails a file, handling rotation"""
     try:
         with open(filepath, "r") as f:
-            # Seek to end of file
             f.seek(0, 2)
             logger.info(f"Started watching {filepath}")
             
@@ -186,19 +177,15 @@ def tail_file(filepath):
                 if line:
                     yield line
                 else:
-                    # No new lines, check if file was rotated
                     try:
-                        # Try to seek current position
                         f.seek(f.tell())
                         time.sleep(0.5)
                     except (OSError, IOError):
-                        # File was rotated, reopen it
                         logger.info("Log file rotated, reopening...")
                         try:
                             f.close()
                         except:
                             pass
-                        # Recursively call tail_file to reopen
                         for new_line in tail_file(filepath):
                             yield new_line
                         return
@@ -206,7 +193,6 @@ def tail_file(filepath):
     except FileNotFoundError:
         logger.error(f"Log file not found: {filepath}")
         time.sleep(5)
-        # Retry
         for line in tail_file(filepath):
             yield line
     except Exception as e:
@@ -216,17 +202,15 @@ def tail_file(filepath):
             yield line
 
 def main():
-    """Main entry point"""
     logger.info(f"Starting log parser on {HOSTNAME} ({LOCAL_IP})")
+    logger.info(f"Watching log file: {LOG_PATH}")
     
-    # Initialize database connection
     if not init_db_pool():
         logger.error("Failed to initialize database, retrying in 5 seconds...")
         time.sleep(5)
         main()
         return
     
-    # Get asset ID
     try:
         asset_id = get_asset_id()
         logger.info(f"Using asset ID: {asset_id}")
@@ -236,7 +220,6 @@ def main():
         main()
         return
     
-    # Start tailing log file
     try:
         for line in tail_file(LOG_PATH):
             event = parse(line)
