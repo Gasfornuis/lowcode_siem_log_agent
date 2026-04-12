@@ -146,13 +146,27 @@ def save(event, asset_id):
             VALUES (%s, %s, NOW(), %s, %s, %s, %s, 'ssh')
         """, (event_id, asset_id, event["severity"], event["source_ip"], event["username"], event["raw_message"]))
         
-        if event["event_type"] in ("failed_password", "invalid_user"):
+        if event["event_type"] == "failed_password":
+            alert_id = str(uuid.uuid4())
+            cur.execute("""
+                INSERT INTO alert (id, event_id, title, severity, status, created_at)
+                VALUES (%s, %s, %s, 'critical', 'open', NOW())
+            """, (alert_id, event_id, f"SSH brute force attempt from {event['source_ip']} targeting {event['username']}"))
+
+        elif event["event_type"] == "invalid_user":
             alert_id = str(uuid.uuid4())
             cur.execute("""
                 INSERT INTO alert (id, event_id, title, severity, status, created_at)
                 VALUES (%s, %s, %s, 'high', 'open', NOW())
-            """, (alert_id, event_id, f"Failed SSH login from {event['source_ip']}"))
-        
+            """, (alert_id, event_id, f"Invalid user {event['username']} from {event['source_ip']}"))
+
+        elif event["event_type"] == "accepted_login":
+            alert_id = str(uuid.uuid4())
+            cur.execute("""
+                INSERT INTO alert (id, event_id, title, severity, status, created_at)
+                VALUES (%s, %s, %s, 'high', 'open', NOW())
+            """, (alert_id, event_id, f"Successful SSH login from {event['source_ip']} as {event['username']}"))
+
         conn.commit()
         cur.close()
         logger.info(f"[{event['event_type']}] {event['source_ip']} -> {event['username']}")
